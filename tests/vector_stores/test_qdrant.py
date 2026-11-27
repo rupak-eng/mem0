@@ -761,13 +761,33 @@ class TestQdrantEnhancedFilters(unittest.TestCase):
         self.assertIsNone(result.must)
 
     def test_not_operator(self):
-        """NOT populates Filter.must_not with nested Filter objects."""
+        """NOT produces a three-valued-logic negation in Filter.must (#8038).
+
+        The negation is a nested Filter: it requires the field to be
+        present/non-null (guard) and excludes points matching the
+        condition. A plain must_not would also match missing/null points.
+        """
         filters = {"NOT": [{"category": "spam"}]}
         result = self.qdrant._create_filter(filters)
         self.assertIsInstance(result, Filter)
-        self.assertEqual(len(result.must_not), 1)
-        self.assertIsNone(result.must)
+        self.assertIsNone(result.must_not)
         self.assertIsNone(result.should)
+        self.assertEqual(len(result.must), 1)
+        negation = result.must[0]
+        self.assertIsInstance(negation, Filter)
+        # Negated condition itself.
+        self.assertEqual(len(negation.must_not), 1)
+        self.assertEqual(negation.must_not[0].key, "category")
+        self.assertIsInstance(negation.must_not[0].match, MatchValue)
+        self.assertEqual(negation.must_not[0].match.value, "spam")
+        # Field-presence guard: not empty and not null.
+        self.assertEqual(len(negation.must), 1)
+        guard = negation.must[0]
+        self.assertIsInstance(guard, Filter)
+        self.assertEqual(len(guard.must_not), 2)
+        self.assertTrue(all(c.key == "category" for c in guard.must_not))
+        self.assertTrue(any(c.is_empty for c in guard.must_not))
+        self.assertTrue(any(c.is_null for c in guard.must_not))
 
     def test_mixed_field_and_and(self):
         """Top-level field conditions and AND can coexist in must."""
@@ -1005,8 +1025,11 @@ class TestQdrantEnhancedFilters(unittest.TestCase):
         }
         result = self.qdrant._create_filter(filters)
         self.assertIsInstance(result, Filter)
-        self.assertIsNotNone(result.must_not)
-        self.assertEqual(len(result.must_not), 1)
+        self.assertIsNone(result.must_not)
+        # user_id condition + one negated-category filter in must.
+        self.assertEqual(len(result.must), 2)
+        self.assertTrue(any(isinstance(c, FieldCondition) and c.key == "user_id" for c in result.must))
+        self.assertTrue(any(isinstance(c, Filter) for c in result.must))
 
     def test_memory_search_or_shape(self):
         """Simulate exact shape Memory.search() sends for OR filters.
@@ -1039,9 +1062,120 @@ class TestQdrantEnhancedFilters(unittest.TestCase):
         }
         result = self.qdrant._create_filter(filters)
         self.assertIsInstance(result, Filter)
-        self.assertIsNotNone(result.must_not)
-        # Deduplicated: NOT wins, $not is skipped — exactly 1 entry
-        self.assertEqual(len(result.must_not), 1)
+        self.assertIsNone(result.must_not)
+        # Deduplicated: NOT wins, $not is skipped — exactly 1 negation entry
+        # in must (alongside the user_id condition).
+        self.assertEqual(len(result.must), 2)
+        self.assertEqual(sum(1 for c in result.must if isinstance(c, Filter)), 1)
+
+
+class TestQdrantNotNullSemantics(unittest.TestCase):
+    """$not / ne must agree on null/missing fields (issue #8038).
+
+    Qdrant's ``must_not`` matches points where the field is missing or
+    null, so a plain ``must_not`` translation of ``$not`` returns those
+    points while ``ne`` (MatchExcept) excludes them — violating De
+    Morgan's Law within Qdrant and diverging from PGVector, where both
+    are SQL NULL comparisons and exclude null/missing rows. These tests
+    run against a real local Qdrant store (path mode), not mocks.
+    """
+
+    DOCS = [
+        {"a": 1, "b": 1},
+        {"a": 1, "b": 0},
+        {"a": 1, "b": None},
+        {"a": 1},
+        {"a": None, "b": 1},
+        {"other": 1},
+    ]
+
+    def _make_store(self, tmp):
+        store = Qdrant(
+            collection_name=f"not_null_{uuid.uuid4().hex[:6]}",
+            embedding_model_dims=4,
+            path=os.path.join(tmp, "qdrant"),
+        )
+        store.insert(
+            vectors=[[1.0, 0.0, 0.0, 0.0]] * len(self.DOCS),
+            payloads=self.DOCS,
+            ids=[str(uuid.uuid4()) for _ in self.DOCS],
+        )
+        return store
+
+    def _count(self, store, filters):
+        return len(store.list(filters=filters, top_k=20)[0])
+
+    def test_not_agrees_with_ne_on_null_and_missing(self):
+        """#8038: not_a == ne_a (0) and not_and == or_ne (1)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp)
+            try:
+                self.assertEqual(self._count(store, {"a": {"ne": 1}}), 0)
+                self.assertEqual(self._count(store, {"$not": [{"a": 1}]}), 0)
+                self.assertEqual(self._count(store, {"$not": [{"a": 1, "b": 1}]}), 1)
+                self.assertEqual(
+                    self._count(store, {"$or": [{"a": {"ne": 1}}, {"b": {"ne": 1}}]}),
+                    1,
+                )
+            finally:
+                store.client.close()
+
+    def test_not_and_group_with_false_conjunct_and_missing_field(self):
+        """#8038: NOT(a=1 AND b=1) is true when a is false even if b is missing.
+
+        (false AND NULL) is false in three-valued logic, so NOT of it is
+        true — the point must be returned, unlike a point whose only
+        false-making field is missing/null.
+        """
+        docs = [
+            {"a": 1, "b": 1},  # excluded: both match
+            {"a": 0},  # included: a is false, b missing
+            {"a": 1, "b": 0},  # included: b is false
+            {"a": None, "b": 1},  # excluded: (NULL AND true) is NULL
+            {"other": 1},  # excluded: (NULL AND NULL) is NULL
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Qdrant(
+                collection_name=f"not_and_{uuid.uuid4().hex[:6]}",
+                embedding_model_dims=4,
+                path=os.path.join(tmp, "qdrant"),
+            )
+            try:
+                store.insert(
+                    vectors=[[1.0, 0.0, 0.0, 0.0]] * len(docs),
+                    payloads=docs,
+                    ids=[str(uuid.uuid4()) for _ in docs],
+                )
+                self.assertEqual(self._count(store, {"$not": [{"a": 1, "b": 1}]}), 2)
+            finally:
+                store.client.close()
+
+    def test_not_or_group_excludes_missing(self):
+        """#8038: NOT(a=1 OR b=1) is false/unknown for every record here."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp)
+            try:
+                self.assertEqual(
+                    self._count(store, {"$not": [{"$or": [{"a": 1}, {"b": 1}]}]}),
+                    0,
+                )
+            finally:
+                store.client.close()
+
+    def test_double_not_with_missing_fields(self):
+        """#8038: NOT(NOT(a=1)) is a=1 — missing/null points stay excluded.
+
+        Four records carry a=1; the null and missing ones must not match.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp)
+            try:
+                self.assertEqual(
+                    self._count(store, {"$not": [{"$not": [{"a": 1}]}]}),
+                    4,
+                )
+            finally:
+                store.client.close()
 
 
 class TestQdrantDatetimeRangeFilters(unittest.TestCase):

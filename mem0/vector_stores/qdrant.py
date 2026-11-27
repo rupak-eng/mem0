@@ -353,7 +353,52 @@ class Qdrant(VectorStoreBase):
                 f"Supported operators: {supported}"
             )
 
-    def _create_filter(self, filters: dict) -> Optional[Filter]:
+    @staticmethod
+    def _validate_logical_filter(key: str, value) -> None:
+        """Check an AND/OR/NOT value is a list of filter dicts."""
+        if not isinstance(value, list):
+            raise ValueError(f"{key} filter value must be a list of filter dicts, got {type(value).__name__}")
+        for i, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"{key} filter list item at index {i} must be a dict, got {type(item).__name__}: {item!r}"
+                )
+
+    def _field_present_filter(self, key: str) -> Filter:
+        """
+        Match points where payload field ``key`` is present, non-null and
+        non-empty.
+
+        Qdrant's ``is_empty`` matches a missing field, a null value and an
+        empty list; ``is_null`` matches a null value. Negating both keeps
+        exactly the points for which a comparison against the field has a
+        defined (non-NULL) result — the three-valued-logic reading PGVector
+        applies (``payload->>key`` is NULL for missing/null, so every
+        comparison against it is NULL and the row is dropped).
+        """
+        return Filter(
+            must_not=[
+                FieldCondition(key=key, is_empty=True),
+                FieldCondition(key=key, is_null=True),
+            ]
+        )
+
+    def _negate_condition(self, condition: FieldCondition) -> Filter:
+        """
+        Three-valued-logic negation of a single field condition.
+
+        A plain ``must_not`` would also match points where the field is
+        missing or null (Qdrant treats "not matching" as matching there),
+        which is why ``$not`` used to disagree with ``ne`` and with
+        PGVector. The field-presence guard restores SQL-style semantics:
+        the negation only holds where the field has a value to compare.
+        """
+        return Filter(
+            must=[self._field_present_filter(condition.key)],
+            must_not=[condition],
+        )
+
+    def _create_filter(self, filters: dict, negated: bool = False) -> Optional[Filter]:
         """
         Create a Filter object from the provided filters.
 
@@ -361,8 +406,16 @@ class Qdrant(VectorStoreBase):
         gt, gte, lt, lte), list operators (in, nin), string operators (contains,
         icontains), and logical operators (AND, OR, NOT).
 
+        Negation follows three-valued logic so ``$not`` agrees with ``ne``
+        and with PGVector on null/missing fields (issue #8038): a negated
+        condition only matches where the field is present and non-null.
+        ``negated`` builds the negation of ``filters`` instead of the filter
+        itself; double negation cancels (NOT(NOT(f)) == f) instead of
+        re-negating an already-guarded filter.
+
         Args:
             filters (dict): Filters to apply.
+            negated (bool): Build the negation of the filters. Internal.
 
         Returns:
             Filter: The created Filter object, or None if filters is empty.
@@ -382,23 +435,51 @@ class Qdrant(VectorStoreBase):
             if norm_key not in normalized:
                 normalized[norm_key] = value
 
+        if negated:
+            # NOT(AND of conjuncts) == OR of NOT(conjunct).
+            disjuncts = []
+            for key, value in normalized.items():
+                if key in ("AND", "OR", "NOT"):
+                    self._validate_logical_filter(key, value)
+
+                if key == "AND":
+                    # NOT(AND subs) == OR of NOT(sub).
+                    for sub in value:
+                        built = self._create_filter(sub, negated=True)
+                        if built:
+                            disjuncts.append(built)
+                elif key == "OR":
+                    # NOT(OR subs) == AND of NOT(sub): a single disjunct.
+                    negated_subs = []
+                    for sub in value:
+                        built = self._create_filter(sub, negated=True)
+                        if built:
+                            negated_subs.append(built)
+                    if negated_subs:
+                        disjuncts.append(Filter(must=negated_subs))
+                elif key == "NOT":
+                    # NOT(NOT subs) == subs: build them positively.
+                    for sub in value:
+                        built = self._create_filter(sub)
+                        if built:
+                            disjuncts.append(built)
+                else:
+                    condition = self._build_field_condition(key, value)
+                    if condition is not None:
+                        disjuncts.append(self._negate_condition(condition))
+
+            if not disjuncts:
+                return None
+            if len(disjuncts) == 1:
+                return disjuncts[0]
+            return Filter(should=disjuncts)
+
         must = []
         should = []
-        must_not = []
 
         for key, value in normalized.items():
             if key in ("AND", "OR", "NOT"):
-                if not isinstance(value, list):
-                    raise ValueError(
-                        f"{key} filter value must be a list of filter dicts, "
-                        f"got {type(value).__name__}"
-                    )
-                for i, item in enumerate(value):
-                    if not isinstance(item, dict):
-                        raise ValueError(
-                            f"{key} filter list item at index {i} must be a dict, "
-                            f"got {type(item).__name__}: {item!r}"
-                        )
+                self._validate_logical_filter(key, value)
 
             if key == "AND":
                 for sub in value:
@@ -412,21 +493,20 @@ class Qdrant(VectorStoreBase):
                         should.append(built)
             elif key == "NOT":
                 for sub in value:
-                    built = self._create_filter(sub)
+                    built = self._create_filter(sub, negated=True)
                     if built:
-                        must_not.append(built)
+                        must.append(built)
             else:
                 condition = self._build_field_condition(key, value)
                 if condition is not None:
                     must.append(condition)
 
-        if not any([must, should, must_not]):
+        if not any([must, should]):
             return None
 
         return Filter(
             must=must or None,
             should=should or None,
-            must_not=must_not or None,
         )
 
     def search(self, query: str, vectors: list, top_k: int = 5, filters: dict = None) -> list:
